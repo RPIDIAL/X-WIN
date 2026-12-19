@@ -20,7 +20,8 @@ from datasets.mimic_cxr import MimicDataset
 from src.masks.multiblock import MaskCollator as MBMaskCollator
 from src.masks.utils import apply_masks
 from datasets.utils import get_transform, get_val_transform
-from src.models.vision_transformer import vit_base, vit_small, vit_predictor
+from src.models.vision_transformer import vit_base, vit_small, vit_predictor, domain_classifier
+from loss import infonce_affinity_loss, domain_classifier_loss, domain_loss
 from src.utils.logging import AverageMeter
 from src.utils.tensors import repeat_interleave_batch
 from src.utils.schedulers import CosineWDSchedule, WarmupCosineSchedule
@@ -50,20 +51,33 @@ parser.add_argument("--predictor_depth", type=int, default=3)
 parser.add_argument("--loss_type", type=str, default="contrastive", choices=["mse", "contrastive"])
 parser.add_argument("--contrastive_temp", type=float, default=0.1)
 parser.add_argument("--recon_weight", type=float, default=1.0)
+parser.add_argument("--affinity_temp", type=float, default=0.1)
+parser.add_argument("--affinity_weight", type=float, default=0.4)
+parser.add_argument("--domain_weight", type=float, default=0.6)
+parser.add_argument("--cls_weight", type=float, default=1.0)
+parser.add_argument("--classifier_depth", type=int, default=2)
 
 
-def compute_alignment_loss(z, h, loss_type, mse_criterion, temperature=0.1):
+def compute_alignment_loss(z, h, loss_type, mse_criterion, temperature=0.1, affinity_temperature=0.1):
+    """Returns (alignment loss, affinity loss). The affinity loss is zero for the MSE objective."""
     if loss_type == "mse":
-        return mse_criterion(z, h)
+        return mse_criterion(z, h), z.new_zeros(())
     if loss_type == "contrastive":
-        z = F.normalize(z, dim=1)
-        h = F.normalize(h, dim=1)
-        logits = torch.matmul(z, h.t()) / temperature
-        labels = torch.arange(logits.size(0), device=logits.device)
-        loss_zh = F.cross_entropy(logits, labels)
-        loss_hz = F.cross_entropy(logits.t(), labels)
-        return 0.5 * (loss_zh + loss_hz)
+        return infonce_affinity_loss(z, h, temperature=temperature, affinity_temperature=affinity_temperature)
     raise ValueError(f"Unknown loss type: {loss_type}")
+
+
+def classify_frozen(classifier, x):
+    """Run the domain classifier with stop-gradient on its parameters (gradients still flow to x)."""
+    params = {k: v.detach() for k, v in classifier.module.named_parameters()}
+    return torch.func.functional_call(classifier.module, params, (x,))
+
+
+def compute_domain_losses(classifier, z_patch, h_patch, z_real_all, z_drr_all):
+    """Returns (L_domain, L_cls). L_cls only updates the classifier; L_domain never updates it."""
+    loss_cls = domain_classifier_loss(classifier(z_real_all.detach()), classifier(z_drr_all.detach()))
+    loss_domain = domain_loss(z_patch, h_patch, classify_frozen(classifier, z_patch))
+    return loss_domain, loss_cls
 
 
 def sample_masks(mask_collator, batch_size, device):
@@ -108,6 +122,9 @@ def train(args):
     predictor_align = DDP(predictor_align, device_ids=[args.local_rank], output_device=args.local_rank, find_unused_parameters=True)
     predictor_recon = vit_predictor(num_patches=num_patches, depth=args.predictor_depth).to(device)
     predictor_recon = DDP(predictor_recon, device_ids=[args.local_rank], output_device=args.local_rank, find_unused_parameters=True)
+
+    classifier = domain_classifier(embed_dim=encoder.module.embed_dim, depth=args.classifier_depth).to(device)
+    classifier = DDP(classifier, device_ids=[args.local_rank], output_device=args.local_rank)
 
     target_encoder = copy.deepcopy(encoder.module).to(device)
     target_encoder = DDP(target_encoder)
@@ -159,17 +176,18 @@ def train(args):
     # Set up optimizer and learning rate scheduler
     ipe = len(train_loader_real)
     param_group = setup_paramgroup(encoder, predictor_align)
-    param_group += [
-        {
-            'params': (p for n, p in predictor_recon.named_parameters()
-                       if ('bias' not in n) and (len(p.shape) != 1))
-        }, {
-            'params': (p for n, p in predictor_recon.named_parameters()
-                       if ('bias' in n) or (len(p.shape) == 1)),
-            'WD_exclude': True,
-            'weight_decay': 0
-        }
-    ]
+    for module in (predictor_recon, classifier):
+        param_group += [
+            {
+                'params': [p for n, p in module.named_parameters()
+                           if ('bias' not in n) and (len(p.shape) != 1)]
+            }, {
+                'params': [p for n, p in module.named_parameters()
+                           if ('bias' in n) or (len(p.shape) == 1)],
+                'WD_exclude': True,
+                'weight_decay': 0
+            }
+        ]
     optimizer = torch.optim.AdamW(param_group)
     scheduler = WarmupCosineSchedule(optimizer, warmup_steps=int(args.warmup*ipe), start_lr=args.start_lr,
                                      ref_lr=args.lr*(args.bs*dist.get_world_size())/256., final_lr=args.final_lr,
@@ -183,6 +201,9 @@ def train(args):
     align_loss_meter = AverageMeter()
     recon_real_loss_meter = AverageMeter()
     recon_drr_loss_meter = AverageMeter()
+    affinity_loss_meter = AverageMeter()
+    domain_loss_meter = AverageMeter()
+    cls_loss_meter = AverageMeter()
     dtime_meter, mtime_meter = AverageMeter(), AverageMeter()
     train_loss, val_loss = [], []
 
@@ -191,6 +212,7 @@ def train(args):
         encoder.train()
         predictor_align.train()
         predictor_recon.train()
+        classifier.train()
         train_sampler_drr.set_epoch(epoch)
         train_sampler_real.set_epoch(epoch)
         iter_start = time.time()
@@ -209,16 +231,17 @@ def train(args):
             z = encoder(img_ctx, masks=None)
             z_view = z.unsqueeze(1).expand(-1, args.num_samples, -1, -1)  # (b, n, l, c)
             z_view = z_view.flatten(0, 1)  # (b*n, l, c)
-            z = predictor_align(z_view, action=action)  # (b*n, l, c)
-            z = z.mean(dim=1)
+            z_patch = predictor_align(z_view, action=action)  # (b*n, l, c)
+            z = z_patch.mean(dim=1)
 
             # Alignment targets
             with torch.no_grad():
-                h = target_encoder(img_tgt)  # (b*n, l, c)
-                h = h.mean(dim=1)
+                h_patch = target_encoder(img_tgt)  # (b*n, l, c)
+                h = h_patch.mean(dim=1)
 
-            loss_align = compute_alignment_loss(
-                z, h, args.loss_type, criterion_mse, temperature=args.contrastive_temp
+            loss_align, loss_affinity = compute_alignment_loss(
+                z, h, args.loss_type, criterion_mse, temperature=args.contrastive_temp,
+                affinity_temperature=args.affinity_temp
             )
 
             # Reconstruction branch (new masked predictor on DRR + real)
@@ -227,9 +250,9 @@ def train(args):
             masks_enc_real, masks_pred_real = sample_masks(mask_collator, img_real.size(0), device)
 
             z_drr_rec = encoder(img_drr, masks=masks_enc_drr)
-            z_drr_rec = predictor_recon(z_drr_rec, masks_x=masks_enc_drr, masks=masks_pred_drr)
+            z_drr_rec, z_drr_all = predictor_recon(z_drr_rec, masks_x=masks_enc_drr, masks=masks_pred_drr, return_all=True)
             z_real_rec = encoder(img_real, masks=masks_enc_real)
-            z_real_rec = predictor_recon(z_real_rec, masks_x=masks_enc_real, masks=masks_pred_real)
+            z_real_rec, z_real_all = predictor_recon(z_real_rec, masks_x=masks_enc_real, masks=masks_pred_real, return_all=True)
 
             with torch.no_grad():
                 h_drr_rec = build_mask_targets(target_encoder, img_drr, masks_pred_drr, repeat_count=len(masks_enc_drr))
@@ -238,7 +261,12 @@ def train(args):
             loss_recon_drr = criterion_mse(z_drr_rec, h_drr_rec)
             loss_recon_real = criterion_mse(z_real_rec, h_real_rec)
             loss_recon = 0.5 * (loss_recon_drr + loss_recon_real)
-            loss = loss_align + args.recon_weight * loss_recon
+
+            # Domain branch (domain classifier on real vs. simulated tokens, and domain loss on predicted views)
+            loss_domain, loss_cls = compute_domain_losses(classifier, z_patch, h_patch, z_real_all, z_drr_all)
+
+            loss = (loss_align + args.affinity_weight * loss_affinity + args.recon_weight * loss_recon
+                    + args.domain_weight * loss_domain + args.cls_weight * loss_cls)
             loss.backward()
             optimizer.step()
             optimizer.zero_grad()
@@ -253,16 +281,23 @@ def train(args):
             reduced_loss_align = all_reduce_loss(loss_align)
             reduced_loss_recon_real = all_reduce_loss(loss_recon_real)
             reduced_loss_recon_drr = all_reduce_loss(loss_recon_drr)
+            reduced_loss_affinity = all_reduce_loss(loss_affinity)
+            reduced_loss_domain = all_reduce_loss(loss_domain)
+            reduced_loss_cls = all_reduce_loss(loss_cls)
             iter_end = time.time()
             loss_meter.update(reduced_loss.item(), dist.get_world_size()*len(img_ctx))
             align_loss_meter.update(reduced_loss_align.item(), dist.get_world_size()*len(img_ctx))
             recon_real_loss_meter.update(reduced_loss_recon_real.item(), dist.get_world_size()*len(img_ctx))
             recon_drr_loss_meter.update(reduced_loss_recon_drr.item(), dist.get_world_size()*len(img_ctx))
+            affinity_loss_meter.update(reduced_loss_affinity.item(), dist.get_world_size()*len(img_ctx))
+            domain_loss_meter.update(reduced_loss_domain.item(), dist.get_world_size()*len(img_ctx))
+            cls_loss_meter.update(reduced_loss_cls.item(), dist.get_world_size()*len(img_ctx))
             mtime_meter.update(iter_end - model_start)
             dtime_meter.update(data_end - iter_start)
 
             if (i+1) % 10 == 0 and is_main_process():
                 print(f"Iter: {i+1}, loss {loss_meter.avg:.6f}, align {align_loss_meter.avg:.6f}, "
+                      f"affinity {affinity_loss_meter.avg:.6f}, domain {domain_loss_meter.avg:.6f}, cls {cls_loss_meter.avg:.6f}, "
                       f"recon_real {recon_real_loss_meter.avg:.6f}, recon_drr {recon_drr_loss_meter.avg:.6f}, "
                       f"model time: {iter_end-model_start:.4f}, "
                       f"lr: {_new_lr:.6f}, wd: {_new_wd:.6f}, teacher momentum: {m:.6f}")
@@ -271,10 +306,12 @@ def train(args):
         train_loss.append(loss_meter.avg)
         if is_main_process():
             print(f"Train -- Epoch: {epoch}, loss {loss_meter.avg:.6f}, align {align_loss_meter.avg:.6f}, "
+                  f"affinity {affinity_loss_meter.avg:.6f}, domain {domain_loss_meter.avg:.6f}, cls {cls_loss_meter.avg:.6f}, "
                   f"recon_real {recon_real_loss_meter.avg:.6f}, recon_drr {recon_drr_loss_meter.avg:.6f}, "
                   f"data time {dtime_meter.avg:.6f}, model time {mtime_meter.avg:.6f} "
                   f"lr: {_new_lr:.6f}, wd: {_new_wd:.6f}, teacher momentum: {m:.6f}")
         loss_meter.reset(); align_loss_meter.reset(); recon_real_loss_meter.reset(); recon_drr_loss_meter.reset()
+        affinity_loss_meter.reset(); domain_loss_meter.reset(); cls_loss_meter.reset()
         dtime_meter.reset(); mtime_meter.reset()
 
         #  Validation for one epoch
@@ -282,21 +319,23 @@ def train(args):
             encoder.eval()
             predictor_align.eval()
             predictor_recon.eval()
+            classifier.eval()
             for i, (img_real, (img_ctx, img_tgt, action)) in enumerate(zip(val_loader_real, cycle(val_loader_drr))):
                 img_tgt, img_ctx, action = img_tgt.to(device), img_ctx.to(device), action.to(device)
                 img_real = img_real.to(device, non_blocking=True)
 
                 # Alignment branch
                 z = encoder(img_ctx, masks=None)
-                z = predictor_align(z, action=action)
-                z = z.mean(dim=1)
+                z_patch = predictor_align(z, action=action)
+                z = z_patch.mean(dim=1)
 
                 # Alignment targets
-                h = target_encoder(img_tgt)
-                h = h.mean(dim=1)
+                h_patch = target_encoder(img_tgt)
+                h = h_patch.mean(dim=1)
 
-                loss_align = compute_alignment_loss(
-                    z, h, args.loss_type, criterion_mse, temperature=args.contrastive_temp
+                loss_align, loss_affinity = compute_alignment_loss(
+                    z, h, args.loss_type, criterion_mse, temperature=args.contrastive_temp,
+                    affinity_temperature=args.affinity_temp
                 )
 
                 # Reconstruction branch
@@ -305,9 +344,9 @@ def train(args):
                 masks_enc_real, masks_pred_real = sample_masks(mask_collator, img_real.size(0), device)
 
                 z_drr_rec = encoder(img_drr, masks=masks_enc_drr)
-                z_drr_rec = predictor_recon(z_drr_rec, masks_x=masks_enc_drr, masks=masks_pred_drr)
+                z_drr_rec, z_drr_all = predictor_recon(z_drr_rec, masks_x=masks_enc_drr, masks=masks_pred_drr, return_all=True)
                 z_real_rec = encoder(img_real, masks=masks_enc_real)
-                z_real_rec = predictor_recon(z_real_rec, masks_x=masks_enc_real, masks=masks_pred_real)
+                z_real_rec, z_real_all = predictor_recon(z_real_rec, masks_x=masks_enc_real, masks=masks_pred_real, return_all=True)
 
                 h_drr_rec = build_mask_targets(target_encoder, img_drr, masks_pred_drr, repeat_count=len(masks_enc_drr))
                 h_real_rec = build_mask_targets(target_encoder, img_real, masks_pred_real, repeat_count=len(masks_enc_real))
@@ -315,7 +354,9 @@ def train(args):
                 loss_recon_drr = criterion_mse(z_drr_rec, h_drr_rec)
                 loss_recon_real = criterion_mse(z_real_rec, h_real_rec)
                 loss_recon = 0.5 * (loss_recon_drr + loss_recon_real)
-                loss = loss_align + args.recon_weight * loss_recon
+                loss_domain, loss_cls = compute_domain_losses(classifier, z_patch, h_patch, z_real_all, z_drr_all)
+                loss = (loss_align + args.affinity_weight * loss_affinity + args.recon_weight * loss_recon
+                        + args.domain_weight * loss_domain + args.cls_weight * loss_cls)
                 reduced_loss = all_reduce_loss(loss)
                 reduced_loss_align = all_reduce_loss(loss_align)
                 reduced_loss_recon_real = all_reduce_loss(loss_recon_real)
@@ -324,12 +365,17 @@ def train(args):
                 align_loss_meter.update(reduced_loss_align.item(), dist.get_world_size()*len(img_ctx))
                 recon_real_loss_meter.update(reduced_loss_recon_real.item(), dist.get_world_size()*len(img_ctx))
                 recon_drr_loss_meter.update(reduced_loss_recon_drr.item(), dist.get_world_size()*len(img_ctx))
+                affinity_loss_meter.update(all_reduce_loss(loss_affinity).item(), dist.get_world_size()*len(img_ctx))
+                domain_loss_meter.update(all_reduce_loss(loss_domain).item(), dist.get_world_size()*len(img_ctx))
+                cls_loss_meter.update(all_reduce_loss(loss_cls).item(), dist.get_world_size()*len(img_ctx))
 
             val_loss.append(loss_meter.avg)
             if is_main_process():
                 print(f"Val -- Epoch: {epoch}, loss {loss_meter.avg:.6f}, align {align_loss_meter.avg:.6f}, "
+                      f"affinity {affinity_loss_meter.avg:.6f}, domain {domain_loss_meter.avg:.6f}, cls {cls_loss_meter.avg:.6f}, "
                       f"recon_real {recon_real_loss_meter.avg:.6f}, recon_drr {recon_drr_loss_meter.avg:.6f}")
             loss_meter.reset(); align_loss_meter.reset(); recon_real_loss_meter.reset(); recon_drr_loss_meter.reset()
+            affinity_loss_meter.reset(); domain_loss_meter.reset(); cls_loss_meter.reset()
 
     if is_main_process():
         # Save last checkpoint
@@ -338,6 +384,7 @@ def train(args):
             'encoder': encoder.module.state_dict(),
             'predictor_align': predictor_align.module.state_dict(),
             'predictor_recon': predictor_recon.module.state_dict(),
+            'classifier': classifier.module.state_dict(),
             'target_encoder': target_encoder.module.state_dict(),
         }
         torch.save(ckpt, os.path.join(args.outdir, 'last_checkpoint.pth'))
