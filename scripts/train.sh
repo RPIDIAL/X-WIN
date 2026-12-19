@@ -22,5 +22,9 @@ torchrun --nproc_per_node=4 train.py \
 --loss_type contrastive \
 --contrastive_temp 0.1 \
 --recon_weight 1.0 \
+--affinity_weight 0.4 \
+--affinity_temp 0.1 \
+--domain_weight 0.6 \
+--cls_weight 1.0 \
 --outdir "$outdir" \
 &> "$logdir" &

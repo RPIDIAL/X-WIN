@@ -315,7 +315,7 @@ class VisionTransformerPredictor(nn.Module):
         x = self.predictor_proj(x)
         return x
 
-    def forward_masked(self, x, masks_x, masks):
+    def forward_masked(self, x, masks_x, masks, return_all=False):
         assert (masks is not None) and (masks_x is not None), 'Cannot run predictor without mask indices'
 
         if not isinstance(masks_x, list):
@@ -351,18 +351,60 @@ class VisionTransformerPredictor(nn.Module):
         for blk in self.predictor_blocks:
             x = blk(x)
         x = self.predictor_norm(x)
-
-        # -- return preds for mask tokens
-        x = x[:, N_ctxt:]
         x = self.predictor_proj(x)
 
-        return x
+        # -- return preds for mask tokens (and, optionally, the full sequence of
+        # -- unmasked tokens + reconstructed mask tokens for the domain classifier)
+        if return_all:
+            return x[:, N_ctxt:], x
+        return x[:, N_ctxt:]
 
-    def forward(self, x, masks_x=None, masks=None, action=None):
+    def forward(self, x, masks_x=None, masks=None, action=None, return_all=False):
         if masks_x is not None and masks is not None:
-            return self.forward_masked(x, masks_x, masks)
+            return self.forward_masked(x, masks_x, masks, return_all=return_all)
         else:
             return self.forward_view(x, action)
+
+
+class DomainClassifier(nn.Module):
+    """ Domain classifier f_c: transformer blocks -> global average pooling -> linear.
+    Outputs one logit per sample (real CXR = 1, simulated DRR = 0).
+    """
+    def __init__(
+        self,
+        embed_dim=768,
+        depth=2,
+        num_heads=12,
+        mlp_ratio=4.0,
+        qkv_bias=True,
+        norm_layer=nn.LayerNorm,
+        init_std=0.02,
+        **kwargs
+    ):
+        super().__init__()
+        self.blocks = nn.ModuleList([
+            Block(dim=embed_dim, num_heads=num_heads, mlp_ratio=mlp_ratio, qkv_bias=qkv_bias, norm_layer=norm_layer)
+            for _ in range(depth)])
+        self.norm = norm_layer(embed_dim)
+        self.head = nn.Linear(embed_dim, 1)
+        self.init_std = init_std
+        self.apply(self._init_weights)
+
+    def _init_weights(self, m):
+        if isinstance(m, nn.Linear):
+            trunc_normal_(m.weight, std=self.init_std)
+            if m.bias is not None:
+                nn.init.constant_(m.bias, 0)
+        elif isinstance(m, nn.LayerNorm):
+            nn.init.constant_(m.bias, 0)
+            nn.init.constant_(m.weight, 1.0)
+
+    def forward(self, x):
+        for blk in self.blocks:
+            x = blk(x)
+        x = self.norm(x)
+        x = x.mean(dim=1)
+        return self.head(x).squeeze(-1)
 
 
 class VisionTransformer(nn.Module):
@@ -482,6 +524,13 @@ class VisionTransformer(nn.Module):
 
 def vit_predictor(**kwargs):
     model = VisionTransformerPredictor(
+        mlp_ratio=4, qkv_bias=True, norm_layer=partial(nn.LayerNorm, eps=1e-6),
+        **kwargs)
+    return model
+
+
+def domain_classifier(**kwargs):
+    model = DomainClassifier(
         mlp_ratio=4, qkv_bias=True, norm_layer=partial(nn.LayerNorm, eps=1e-6),
         **kwargs)
     return model
