@@ -63,6 +63,9 @@ torchrun --nproc_per_node=4 train.py \
 &> "$logdir" &
 ```
 
+## Pretrained Weights
+A ViT-B/16 encoder pretrained at 512×512 resolution on MIMIC-CXR chest X-rays and NLST-derived DRRs is available on Hugging Face: [yangzefan/vitb16-512-cxr-drr](https://huggingface.co/yangzefan/vitb16-512-cxr-drr). It takes a chest X-ray image as input and returns image and patch embeddings.
+
 ## Requirements
 This codebase runs on `Python 3.8.20`.
 Requirements:
